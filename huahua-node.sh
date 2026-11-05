@@ -197,6 +197,10 @@ toml_set() {
 }
 q() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
 
+# is_uint <value>: a plain decimal integer, small enough for shell arithmetic.
+# Values read from RPC or REST responses go through it before any arithmetic.
+is_uint() { [[ ${1:-} =~ ^(0|[1-9][0-9]{0,17})$ ]]; }
+
 port_busy() { ss -Hltn "sport = :$1" 2>/dev/null | grep -q . ; }
 
 arch() {
@@ -459,7 +463,7 @@ parse_consensus() {
 }
 
 # pct1 <part> <total>: percentage with one decimal
-pct1() { [ "${2:-0}" -gt 0 ] || { echo "0.0"; return; }; local p=$(( $1 * 1000 / $2 )); echo "$((p / 10)).$((p % 10))"; }
+pct1() { is_uint "${1:-}" && is_uint "${2:-}" && [ "$2" -gt 0 ] || { echo "0.0"; return; }; local p=$(( $1 * 1000 / $2 )); echo "$((p / 10)).$((p % 10))"; }
 
 # vote_bar <width> <voted> <total>: a bar of the voting power that has
 # voted, with the 2/3 mark
@@ -488,6 +492,8 @@ consensus_lines() {
   h=${CONS_HRS%%/*}; r=${CONS_HRS#*/}; s=${r#*/}; r=${r%%/*}
   IFS=$'\t' read -r pv_v pv_t <<< "$CONS_PV"
   IFS=$'\t' read -r pc_v pc_t <<< "$CONS_PC"
+  is_uint "$pv_v" && is_uint "$pv_t" || pv_v=0 pv_t=0
+  is_uint "$pc_v" && is_uint "$pc_t" || pc_v=0 pc_t=0
   age=''
   if [ -n "$CONS_START" ]; then
     age=$(( $(date +%s) - $(date -d "$CONS_START" +%s 2>/dev/null || date +%s) ))
@@ -1268,6 +1274,7 @@ restore_snapshot() {
   local meta file size sha tmp
   meta=$(curl -fs --max-time 15 "$SNAPSHOT_URL/latest.json") || die "snapshot index not reachable: $SNAPSHOT_URL/latest.json"
   file=$(jq -r .file <<< "$meta") sha=$(jq -r .sha256 <<< "$meta") size=$(jq -r '.size // 0' <<< "$meta")
+  is_uint "$size" || size=0
   info "snapshot at height $(jq -r .height <<< "$meta") from $(jq -r .date <<< "$meta"), $((size / 1024 / 1024)) MiB"
   # the archive and its extracted data live side by side for a while: the
   # extracted state takes about twice the compressed size
@@ -1299,6 +1306,7 @@ sync_state() {
       local rpc latest trust_height trust_hash
       rpc=${STATESYNC_RPCS%%,*}; rpc=${rpc%:443}
       latest=$(curl -fs --max-time 10 "$rpc/block" | jq -r .result.block.header.height) || die "RPC not reachable: $rpc"
+      is_uint "$latest" || die "invalid block height from $rpc"
       trust_height=$((latest - 2000))
       trust_hash=$(curl -fs --max-time 10 "$rpc/block?height=$trust_height" | jq -r .result.block_id.hash)
       local cfg=$NODE_HOME/config/config.toml
@@ -1518,6 +1526,7 @@ watch_sync() {
     if [ $((i % 4)) = 0 ]; then
       if st=$(rpc_status 2>/dev/null); then
         h=$(jq -r .result.sync_info.latest_block_height <<< "$st")
+        is_uint "$h" || h=0
         catching=$(jq -r .result.sync_info.catching_up <<< "$st")
         peers=$(curl -fs --max-time 3 "$(local_rpc)/net_info" 2>/dev/null | jq -r .result.n_peers 2>/dev/null || echo "$peers")
       fi
@@ -1829,6 +1838,7 @@ tui_refresh() {
     T_SVC=$(service_ctl status 2>/dev/null || true)
     if T_ST=$(rpc_status 2>/dev/null); then
       T_H=$(jq -r .result.sync_info.latest_block_height <<< "$T_ST")
+      is_uint "$T_H" || T_H=0
       T_CATCH=$(jq -r .result.sync_info.catching_up <<< "$T_ST")
       if [ "$T_CATCH" != "${T_CATCH_PREV:-}" ]; then T_RATE='' T_RATE_AT='' T_BINT='' T_CATCH_PREV=$T_CATCH; fi
       T_BTIME=$(jq -r .result.sync_info.latest_block_time <<< "$T_ST")
@@ -1892,6 +1902,7 @@ tui_refresh() {
 upgrade_eta() {
   local left
   [ -n "${T_PLAN_HEIGHT:-}" ] && [ "${T_H:-0}" -gt 0 ] || return 0
+  is_uint "$T_PLAN_HEIGHT" || return 0
   left=$((T_PLAN_HEIGHT - T_H))
   [ "$left" -gt 0 ] || { echo "height reached"; return; }
   if [ "${T_BINT:-0}" -gt 0 ]; then echo "in $left blocks (~$(fmt_duration $((left * T_BINT / 10))))"
