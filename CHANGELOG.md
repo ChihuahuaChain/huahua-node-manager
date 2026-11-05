@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.7 (2026-11-05)
+
+- Heights, sizes and voting power read from remote nodes and the snapshot index are validated as numbers before use.
+- Snapshot restore accepts only regular files and directories under `data/`, and only release tags in the index version.
+- Snapshot restore keeps the validator signing state, and the wipe leaves it in place.
+
 ## 0.3.6 (2026-10-10)
 
 - Fix: the Validator tab and `huahua-node status` said "not a validator" for a validator running chihuahuad v10. The staking query through the binary failed silently: SDK 0.50 replaced the `--limit` flag with `--page-limit`, and writes the consensus key as `{type, value}` instead of `{@type, key}`. Both forms are handled, and a failing binary query falls back to the REST API. A validator out of the active set (jailed, unbonded) is looked up through the whole set.
