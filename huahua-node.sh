@@ -1169,6 +1169,7 @@ chain_version() {
   v=$(curl -fs --max-time 10 "$SNAPSHOT_URL/latest.json" | jq -r '.version // empty' 2>/dev/null || true)
   [ -n "$v" ] || v=$(curl -fs --max-time 10 "https://api.github.com/repos/$GITHUB_REPO/releases/latest" | jq -r .tag_name)
   [ -n "$v" ] && [ "$v" != null ] || die "cannot determine the chihuahuad version to install"
+  [[ $v =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid chihuahuad version: $v"
   echo "$v"
 }
 
@@ -1270,10 +1271,26 @@ wipe_chain_data() {
   else echo '{"height":"0","round":0,"step":0}' > "$state"; fi
 }
 
+# snapshot_foreign_member <archive>: the first member that is not a regular
+# file or a directory under data/; nothing when the archive holds chain data only
+snapshot_foreign_member() {
+  lz4 -dc < "$1" | LC_ALL=C tar -tvf - --numeric-owner 2>/dev/null | LC_ALL=C awk '
+    {
+      t = substr($0, 1, 1); n = $0
+      sub(/^[^ ]+ +[^ ]+ +[0-9,]+ +[^ ]+ +[^ ]+ /, "", n)
+      good = (t == "-" || t == "d") && index("/" n "/", "/../") == 0 &&
+        (n ~ /^(\.\/)?data\/./ || (t == "d" && n ~ /^(\.\/)?(data\/)?$/))
+      if (!good && !found) { found = 1; bad = n }
+    }
+    END { if (found) print bad }'
+}
+
 restore_snapshot() {
-  local meta file size sha tmp
+  local meta file size sha tmp bad
   meta=$(curl -fs --max-time 15 "$SNAPSHOT_URL/latest.json") || die "snapshot index not reachable: $SNAPSHOT_URL/latest.json"
   file=$(jq -r .file <<< "$meta") sha=$(jq -r .sha256 <<< "$meta") size=$(jq -r '.size // 0' <<< "$meta")
+  [[ $file =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid file name in the snapshot index"
+  [[ $sha =~ ^[0-9a-f]{64}$ ]] || die "invalid sha256 in the snapshot index"
   is_uint "$size" || size=0
   info "snapshot at height $(jq -r .height <<< "$meta") from $(jq -r .date <<< "$meta"), $((size / 1024 / 1024)) MiB"
   # the archive and its extracted data live side by side for a while: the
@@ -1287,9 +1304,14 @@ restore_snapshot() {
   fi
   tmp=$NODE_HOME/snapshot.tar.lz4
   download "$SNAPSHOT_URL/$file" "$tmp" "$sha"
-  ok "snapshot verified"
+  ok "snapshot matches its index"
   info "extracting"
-  lz4 -dc < "$tmp" | tar -xf - -C "$NODE_HOME"
+  bad=$(snapshot_foreign_member "$tmp") || { rm -f "$tmp"; die "the snapshot archive cannot be read"; }
+  [ -z "$bad" ] || { rm -f "$tmp"; die "unexpected member in the snapshot: $bad"; }
+  # chain data only: no owners or modes from the archive, and neither the wasm
+  # module cache (the node rebuilds it) nor a pending upgrade from the archive
+  lz4 -dc < "$tmp" | tar -xf - -C "$NODE_HOME" --no-same-owner --no-same-permissions --no-overwrite-dir \
+    --exclude=wasm/cache --exclude=data/upgrade-info.json
   rm -f "$tmp"
   [ -f "$NODE_HOME/data/priv_validator_state.json" ] ||
     echo '{"height":"0","round":0,"step":0}' > "$NODE_HOME/data/priv_validator_state.json"

@@ -2,6 +2,7 @@
 # Regression checks for the handling of remote data. They use local fixtures
 # only: run with `bash tests/regression.sh` from anywhere.
 set -uo pipefail
+set -a  # the fixtures below run in a new shell, with the script's own options
 
 SCRIPT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/huahua-node.sh
 WORK=$(mktemp -d)
@@ -17,8 +18,9 @@ pass() { passed=$((passed + 1)); printf 'ok    %s\n' "$1"; }
 fail() { fails=$((fails + 1)); printf 'FAIL  %s\n' "$1"; }
 # check <name> <command...>: the command must succeed
 check() { local n=$1; shift; if "$@"; then pass "$n"; else fail "$n"; fi; }
-# subshell with the script's functions loaded
-run() { ( source "$LIB"; "$@" ); }
+# a new shell with the script's functions and options, so that a failing
+# command stops it as it does in a real run
+run() { bash -c 'source "$0"; "$@"' "$LIB" "$@"; }
 no_marker() { [ ! -e "$MARK" ]; }
 # a value that runs a command if the shell evaluates it as arithmetic
 PAYLOAD="PATH[\$(echo ran > $MARK)]"
@@ -57,6 +59,124 @@ printf '{"result":{"block":{"header":{"height":"%s"}}}}' "$PAYLOAD" > "$WORK/rpc
 t_statesync() { STATESYNC_RPCS=file://$WORK/rpc SYNC=statesync NODE_HOME=$WORK/nohome; sync_state; }
 if run t_statesync >/dev/null 2>&1; then fail "state sync refuses a non-numeric height"; else pass "state sync refuses a non-numeric height"; fi
 check "state sync evaluates nothing" no_marker
+
+# ---------------------------------------------------------------- snapshot archive
+# lz4 from the system when it is there, else a pass-through with the same usage
+if ! command -v lz4 >/dev/null; then
+  mkdir -p "$WORK/shim"
+  printf '#!/bin/sh\nexec cat\n' > "$WORK/shim/lz4"; chmod +x "$WORK/shim/lz4"
+  export PATH=$WORK/shim:$PATH
+fi
+
+# make_snapshot <dir with the tree> <tar arguments...>: publishes the tree in $WORK/srv
+make_snapshot() {
+  local tree=$1 sha size; shift
+  rm -rf "$WORK/srv"; mkdir -p "$WORK/srv"
+  tar -cf - -C "$tree" "$@" | lz4 -c > "$WORK/srv/s.tar.lz4"
+  sha=$(sha256sum "$WORK/srv/s.tar.lz4" | cut -d' ' -f1)
+  size=${SNAP_SIZE:-$(stat -c %s "$WORK/srv/s.tar.lz4")}
+  jq -n --arg sha "$sha" --arg size "$size" --arg file "${SNAP_FILE:-s.tar.lz4}" \
+    '{file: $file, sha256: $sha, size: $size, height: 1, date: "d", version: "v1.2.3"}' > "$WORK/srv/latest.json"
+}
+# new_home: a node directory with a key and a signing state at height 999
+new_home() {
+  NH=$WORK/node
+  rm -rf "$NH"; mkdir -p "$NH/config" "$NH/data" "$NH/bin"
+  echo original > "$NH/config/priv_validator_key.json"
+  echo original > "$NH/bin/cosmovisor"
+  echo '{"height":"999","round":0,"step":0}' > "$NH/data/priv_validator_state.json"
+}
+t_restore() { SNAPSHOT_URL=file://$WORK/srv NODE_HOME=$NH; restore_snapshot; }
+# restored: restore_snapshot succeeds, and the key and the binary are untouched
+restored() {
+  run t_restore >/dev/null 2>&1 && [ "$(cat "$NH/config/priv_validator_key.json")" = original ] &&
+    [ "$(cat "$NH/bin/cosmovisor")" = original ]
+}
+# refused: restore_snapshot stops, and nothing outside data/ changed
+refused() {
+  ! run t_restore >/dev/null 2>&1 && [ "$(cat "$NH/config/priv_validator_key.json")" = original ] &&
+    [ "$(cat "$NH/bin/cosmovisor")" = original ]
+}
+
+T=$WORK/tree; mkdir -p "$T/data/application.db" "$T/data/wasm/wasm/state/wasm" "$T/data/wasm/wasm/cache/modules" "$T/config" "$T/bin"
+echo db > "$T/data/application.db/000001.log"
+echo code > "$T/data/wasm/wasm/state/wasm/abc"
+echo native > "$T/data/wasm/wasm/cache/modules/abc.module"
+echo '{"name":"x","height":1}' > "$T/data/upgrade-info.json"
+echo replaced > "$T/config/priv_validator_key.json"
+echo replaced > "$T/bin/cosmovisor"
+
+new_home; make_snapshot "$T" data
+check "a data/ archive restores" restored
+check "chain data is extracted" test -f "$NH/data/application.db/000001.log"
+check "contract code is extracted" test -f "$NH/data/wasm/wasm/state/wasm/abc"
+check "the wasm module cache is not extracted" test ! -e "$NH/data/wasm/wasm/cache"
+check "a pending upgrade is not extracted" test ! -e "$NH/data/upgrade-info.json"
+
+new_home; ( cd "$T" && tar -cf - ./data ) | lz4 -c > "$WORK/x"; make_snapshot "$T" data
+cp "$WORK/x" "$WORK/srv/s.tar.lz4"; jq --arg s "$(sha256sum "$WORK/x" | cut -d' ' -f1)" '.sha256 = $s' "$WORK/srv/latest.json" > "$WORK/j"; cp "$WORK/j" "$WORK/srv/latest.json"
+check "a ./data/ archive restores" restored
+check "a ./data/ archive extracts" test -f "$NH/data/application.db/000001.log"
+
+new_home; make_snapshot "$T" data config
+check "a member in config/ is refused" refused
+new_home; make_snapshot "$T" data bin
+check "a member in bin/ is refused" refused
+
+# members that tar cannot be asked to create from a plain tree
+make_special() {
+  python3 -I - "$WORK/special.tar" "$1" <<'PY' || return 1
+import io, sys, tarfile
+kind = sys.argv[2]
+t = tarfile.open(sys.argv[1], "w", format=tarfile.GNU_FORMAT)
+def link(name, target, typ):
+    i = tarfile.TarInfo(name); i.type = typ; i.linkname = target; t.addfile(i)
+def reg(name):
+    i = tarfile.TarInfo(name); i.size = 1; t.addfile(i, io.BytesIO(b"x"))
+if kind == "symlink": link("data/s", "/etc", tarfile.SYMTYPE)
+if kind == "hardlink": link("data/h", "config/priv_validator_key.json", tarfile.LNKTYPE)
+if kind == "data-symlink": link("data", "/tmp", tarfile.SYMTYPE)
+if kind == "data-file": reg("data")
+if kind == "dotdot": reg("data/../bin/cosmovisor")
+if kind == "absolute": reg("/data/x")
+if kind == "fifo": link("data/f", "", tarfile.FIFOTYPE)
+t.close()
+PY
+  lz4 -c < "$WORK/special.tar" > "$WORK/srv/s.tar.lz4"
+  jq --arg s "$(sha256sum "$WORK/srv/s.tar.lz4" | cut -d' ' -f1)" '.sha256 = $s' "$WORK/srv/latest.json" > "$WORK/j"
+  cp "$WORK/j" "$WORK/srv/latest.json"
+}
+for kind in symlink hardlink data-symlink data-file dotdot absolute fifo; do
+  new_home; make_snapshot "$T" data; make_special "$kind"
+  check "a $kind member is refused" refused
+  check "a $kind member leaves the archive removed" test ! -e "$NH/snapshot.tar.lz4"
+done
+
+new_home; SNAP_FILE=../s.tar.lz4 make_snapshot "$T" data
+check "a file name with a path is refused" refused
+new_home; make_snapshot "$T" data
+jq '.sha256 = "zz"' "$WORK/srv/latest.json" > "$WORK/j"; cp "$WORK/j" "$WORK/srv/latest.json"
+check "a malformed sha256 is refused" refused
+new_home; make_snapshot "$T" data
+echo tampered >> "$WORK/srv/s.tar.lz4"
+check "an archive that does not match its index is refused" refused
+new_home; make_snapshot "$T" data
+head -c "$(( $(stat -c %s "$WORK/srv/s.tar.lz4") / 2 ))" "$WORK/srv/s.tar.lz4" > "$WORK/x"; cp "$WORK/x" "$WORK/srv/s.tar.lz4"
+jq --arg s "$(sha256sum "$WORK/x" | cut -d' ' -f1)" '.sha256 = $s' "$WORK/srv/latest.json" > "$WORK/j"; cp "$WORK/j" "$WORK/srv/latest.json"
+check "an unreadable archive is refused" refused
+new_home; SNAP_SIZE=$PAYLOAD make_snapshot "$T" data
+check "a non-numeric size restores" restored
+check "a non-numeric size evaluates nothing" no_marker
+
+# ---------------------------------------------------------------- release tag
+t_version() { SNAPSHOT_URL=file://$WORK/idx; chain_version; }
+mkdir -p "$WORK/idx"
+echo '{"version":"v10.0.1"}' > "$WORK/idx/latest.json"
+check "a release tag is accepted" test "$(run t_version 2>/dev/null)" = v10.0.1
+for v in ../../../../other/repo/releases/download/v1 v1.2 'v1.2.3/../../x' 'v1.2.3?x' $'v1.2.3\nx'; do
+  jq -n --arg v "$v" '{version: $v}' > "$WORK/idx/latest.json"
+  if run t_version >/dev/null 2>&1; then fail "version refused: $v"; else pass "version refused: $v"; fi
+done
 
 # ---------------------------------------------------------------- summary
 printf '\n%d passed, %d failed\n' "$passed" "$fails"

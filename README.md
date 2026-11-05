@@ -46,7 +46,7 @@ bash huahua-node.sh
 - **Fast sync:**
   - downloads the latest snapshot from [snapshots.chihuahua.wtf](https://snapshots.chihuahua.wtf), refreshed every 12 hours: a synced node in about a minute;
   - or restores the state from the network peers with state sync.
-- **Verified downloads:** the `chihuahuad` release, cosmovisor, the genesis and the snapshot are all checked against their sha256 before use.
+- **Verified downloads:** the `chihuahuad` release, cosmovisor and the genesis are checked against their sha256 before use. The snapshot is checked against the sha256 in its own index, which detects a corrupt download but does not authenticate the snapshot host; only chain data is extracted from it.
 - **Automatic upgrades:** an hourly check prepares the upgrade scheduled by governance, and cosmovisor switches the binary at the upgrade height. It can be turned on and off at any time; `huahua-node upgrade` prepares an upgrade by hand, even while its proposal is still in voting.
 - **Two ways to run:** a systemd service, or a Docker container (`docker compose`, host network).
 - **Networking:**
@@ -320,7 +320,7 @@ Afterwards the dashboard header, the Validator tab and `huahua-node status` show
 
 ## Security
 
-- Every download is verified against its sha256 before it is used.
+- Every download is checked against its sha256 before it is used. The snapshot's sha256 comes from the same host as the snapshot, so it proves integrity, not origin: the extraction accepts only regular files and directories under `data/`, and the version in the index must be a release tag of `ChihuahuaChain/chihuahua`. Use a snapshot host you trust, or state sync.
 - Keys never leave the machine. A replace or an uninstall backs them up to a `chmod 700` directory first.
 - `sudo` is only needed for the systemd service, the missing packages and the firewall port. The Docker mode runs as the current user.
 - The validator transaction is shown in full and sent only after an explicit yes.
