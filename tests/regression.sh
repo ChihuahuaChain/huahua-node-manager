@@ -178,6 +178,57 @@ for v in ../../../../other/repo/releases/download/v1 v1.2 'v1.2.3/../../x' 'v1.2
   if run t_version >/dev/null 2>&1; then fail "version refused: $v"; else pass "version refused: $v"; fi
 done
 
+# ---------------------------------------------------------------- signing state
+height() { jq -r .height "$NH/data/priv_validator_state.json"; }
+ST=$WORK/stree; mkdir -p "$ST/data"; echo db > "$ST/data/db"
+
+for h in 0 123 5000; do
+  echo "{\"height\":\"$h\",\"round\":0,\"step\":0}" > "$ST/data/priv_validator_state.json"
+  new_home; make_snapshot "$ST" data
+  check "archive state at height $h restores" restored
+  check "archive state at height $h leaves 999" test "$(height)" = 999
+done
+
+new_home; ( cd "$ST" && tar -cf - ./data ) | lz4 -c > "$WORK/x"; make_snapshot "$ST" data
+cp "$WORK/x" "$WORK/srv/s.tar.lz4"; jq --arg s "$(sha256sum "$WORK/x" | cut -d' ' -f1)" '.sha256 = $s' "$WORK/srv/latest.json" > "$WORK/j"; cp "$WORK/j" "$WORK/srv/latest.json"
+check "./data/ archive state restores" restored
+check "./data/ archive state leaves 999" test "$(height)" = 999
+
+rm -f "$ST/data/priv_validator_state.json"; mkdir -p "$ST/data/priv_validator_state.json"; echo x > "$ST/data/priv_validator_state.json/x"
+new_home; make_snapshot "$ST" data
+check "a directory in place of the state restores" restored
+check "a directory in place of the state leaves 999" test "$(height)" = 999
+rm -rf "$ST/data/priv_validator_state.json"
+
+new_home; make_snapshot "$ST" data
+check "an archive without the state restores" restored
+check "an archive without the state leaves 999" test "$(height)" = 999
+
+new_home; rm -f "$NH/data/priv_validator_state.json"; make_snapshot "$ST" data
+check "without a kept state the archive still restores" restored
+check "without a kept state the height is 0" test "$(height)" = 0
+
+t_wipe() { NODE_HOME=$NH; wipe_chain_data; }
+t_wipe_restore() { SNAPSHOT_URL=file://$WORK/srv NODE_HOME=$NH; wipe_chain_data; restore_snapshot; }
+new_home; mkdir -p "$NH/wasm" "$NH/data/application.db"; echo old > "$NH/data/application.db/old"
+inode=$(stat -c %i "$NH/data/priv_validator_state.json")
+run t_wipe >/dev/null 2>&1
+check "the wipe keeps the height" test "$(height)" = 999
+check "the wipe does not recreate the state file" test "$(stat -c %i "$NH/data/priv_validator_state.json")" = "$inode"
+check "the wipe removes the chain data" test ! -e "$NH/data/application.db"
+check "the wipe removes the wasm directory" test ! -e "$NH/wasm"
+new_home; rm -f "$NH/data/priv_validator_state.json"; run t_wipe >/dev/null 2>&1
+check "the wipe writes a state when there is none" test "$(height)" = 0
+
+# a linked data directory: replaced by a plain one, with the height kept
+echo '{"height":"0","round":0,"step":0}' > "$ST/data/priv_validator_state.json"
+new_home; rm -rf "$WORK/disk"; mkdir -p "$WORK/disk"
+mv "$NH/data/priv_validator_state.json" "$WORK/disk/"; rmdir "$NH/data"; ln -s "$WORK/disk" "$NH/data"
+make_snapshot "$ST" data
+check "a linked data directory restores" run t_wipe_restore
+check "a linked data directory keeps the height" test "$(height)" = 999
+check "a linked data directory gets the new data" test -f "$NH/data/db"
+
 # ---------------------------------------------------------------- summary
 printf '\n%d passed, %d failed\n' "$passed" "$fails"
 [ "$fails" = 0 ]

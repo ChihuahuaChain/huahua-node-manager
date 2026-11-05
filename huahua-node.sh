@@ -1264,11 +1264,18 @@ configure_node() {
 
 wipe_chain_data() {
   local state=$NODE_HOME/data/priv_validator_state.json keep=''
-  [ -f "$state" ] && keep=$(cat "$state")
-  rm -rf "${NODE_HOME:?}/data" "${NODE_HOME:?}/wasm"
+  # a linked data directory becomes a plain one, as tar does not extract through it
+  if [ -L "$NODE_HOME/data" ]; then
+    [ -f "$state" ] && keep=$(cat "$state")
+    rm -f "$NODE_HOME/data"
+    mkdir -p "$NODE_HOME/data"
+    [ -z "$keep" ] || printf '%s\n' "$keep" > "$state"
+  fi
   mkdir -p "$NODE_HOME/data"
-  if [ -n "$keep" ]; then printf '%s\n' "$keep" > "$state"
-  else echo '{"height":"0","round":0,"step":0}' > "$state"; fi
+  # the signing state stays in place, so an interrupted wipe cannot lose it
+  find "${NODE_HOME:?}/data" -mindepth 1 -maxdepth 1 ! -name priv_validator_state.json -exec rm -rf {} +
+  rm -rf "${NODE_HOME:?}/wasm"
+  [ -s "$state" ] || echo '{"height":"0","round":0,"step":0}' > "$state"
 }
 
 # snapshot_foreign_member <archive>: the first member that is not a regular
@@ -1309,9 +1316,10 @@ restore_snapshot() {
   bad=$(snapshot_foreign_member "$tmp") || { rm -f "$tmp"; die "the snapshot archive cannot be read"; }
   [ -z "$bad" ] || { rm -f "$tmp"; die "unexpected member in the snapshot: $bad"; }
   # chain data only: no owners or modes from the archive, and neither the wasm
-  # module cache (the node rebuilds it) nor a pending upgrade from the archive
+  # module cache (the node rebuilds it) nor a pending upgrade from the archive.
+  # The validator signing state on this node is never replaced by the archive's.
   lz4 -dc < "$tmp" | tar -xf - -C "$NODE_HOME" --no-same-owner --no-same-permissions --no-overwrite-dir \
-    --exclude=wasm/cache --exclude=data/upgrade-info.json
+    --exclude=data/priv_validator_state.json --exclude=wasm/cache --exclude=data/upgrade-info.json
   rm -f "$tmp"
   [ -f "$NODE_HOME/data/priv_validator_state.json" ] ||
     echo '{"height":"0","round":0,"step":0}' > "$NODE_HOME/data/priv_validator_state.json"
