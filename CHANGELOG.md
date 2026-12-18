@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.8 (2026-12-18)
+
+- New: `huahua-node node-update` installs a later `chihuahuad` release of the same line in place, for releases with no upgrade height (security fixes, hardened builds such as v10.1.2). It downloads and verifies the binary, stops the node, replaces the binary and starts the node again; the previous binary is kept and `huahua-node node-update --rollback` goes back to it. A release of another line, or one scheduled as a chain upgrade, is refused.
+- `huahua-node status` says when such a release is out, and whether the node binary is position independent.
+- Fix: the release lookups no longer depend on the GitHub API alone. Behind an address that shares the API rate limit, the hourly upgrade check found no release for a scheduled upgrade, and the manager did not see its own new versions. The release pages are used when the API does not answer.
+- Fix: the hourly upgrade check no longer stops when the node RPC is down. The scheduled upgrade is read from the public REST APIs, so the binary is prepared also for a node that is stopped or halted.
+
 ## 0.3.7 (2026-11-05)
 
 - Heights, sizes and voting power read from remote nodes and the snapshot index are validated as numbers before use.
