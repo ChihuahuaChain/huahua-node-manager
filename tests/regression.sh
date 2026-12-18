@@ -229,6 +229,65 @@ check "a linked data directory restores" run t_wipe_restore
 check "a linked data directory keeps the height" test "$(height)" = 999
 check "a linked data directory gets the new data" test -f "$NH/data/db"
 
+# ---------------------------------------------------------------- in-place releases
+t_patch() { patch_of "$1" "$2"; }
+check "a later release of the same line replaces in place" test "$(run t_patch v10.1.1 v10.1.2)" = v10.1.2
+check "the running version may lack the v" test "$(run t_patch 10.1.1 v10.1.2)" = v10.1.2
+for pair in "v10.1.2 v10.1.2" "v10.1.2 v10.1.1" "v10.1.2 v10.2.0" "v10.1.2 v11.0.0" "v10.1.2 v10.1.3-rc1" "v10.1.2 $PAYLOAD" "junk v10.1.2"; do
+  # shellcheck disable=SC2086
+  if run t_patch $pair >/dev/null 2>&1; then fail "not an in-place release: $pair"; else pass "not an in-place release: $pair"; fi
+done
+check "patch_of evaluates nothing" no_marker
+
+printf '\177ELF\2\1\1\0\0\0\0\0\0\0\0\0\3\0' > "$WORK/pie"; printf '\177ELF\2\1\1\0\0\0\0\0\0\0\0\0\2\0' > "$WORK/exe"
+check "a position independent binary is recognised" run is_pie "$WORK/pie"
+if run is_pie "$WORK/exe" 2>/dev/null; then fail "a fixed-address binary is not PIE"; else pass "a fixed-address binary is not PIE"; fi
+
+quiet() { "$@" >/dev/null 2>&1; }
+# a node whose "binary" is a script printing its version; the service and the
+# download are replaced by local stand-ins
+NU=$WORK/nu; mkdir -p "$NU/bin"
+fake_bin() { printf '#!/bin/sh\necho %s\n' "$2" > "$1"; chmod 755 "$1"; }
+t_node_update() {
+  INSTALL_TYPE=docker NODE_ROLE=full MONIKER=t NODE_HOME=$NU COSMOVISOR=no CONF_LOADED=1 HUAHUA_YES=1
+  SNAPSHOT_URL=file://$WORK/idx
+  service_ctl() { echo "$1" >> "$NU/service.log"; }
+  rpc_status() { echo '{}'; }
+  upgrade_plan() { :; }
+  fetch_release() { fake_bin "$2" "$1"; }
+  confirm() { return 0; }
+  cmd_node_update "$@"
+}
+echo '{"version":"v10.1.2"}' > "$WORK/idx/latest.json"
+fake_bin "$NU/bin/chihuahuad" v10.1.1
+check "node-update installs the later release" quiet run t_node_update
+check "the new binary is in place" test "$("$NU/bin/chihuahuad")" = v10.1.2
+check "the previous binary is kept" test "$("$NU/bin/chihuahuad.previous")" = v10.1.1
+check "the node is stopped before the swap and started after" test "$(tr '\n' ' ' < "$NU/service.log")" = "stop start "
+check "nothing left to install" quiet run t_node_update
+check "an up to date node is not restarted" test "$(tr '\n' ' ' < "$NU/service.log")" = "stop start "
+if run t_node_update v11.0.0 >/dev/null 2>&1; then fail "another line is refused"; else pass "another line is refused"; fi
+if run t_node_update v10.1.1 >/dev/null 2>&1; then fail "an older release is refused"; else pass "an older release is refused"; fi
+check "a refused release changes nothing" test "$("$NU/bin/chihuahuad")" = v10.1.2
+check "node-update --rollback goes back" quiet run t_node_update --rollback
+check "the previous binary runs again" test "$("$NU/bin/chihuahuad")" = v10.1.1
+t_node_update_bad() {
+  INSTALL_TYPE=docker NODE_ROLE=full MONIKER=t NODE_HOME=$NU COSMOVISOR=no CONF_LOADED=1 HUAHUA_YES=1
+  service_ctl() { echo "$1" >> "$NU/service.log"; }; rpc_status() { echo '{}'; }; upgrade_plan() { :; }; confirm() { return 0; }
+  fetch_release() { fake_bin "$2" v9.9.9; }
+  cmd_node_update v10.1.2
+}
+: > "$NU/service.log"
+if run t_node_update_bad >/dev/null 2>&1; then fail "a binary of another version is refused"; else pass "a binary of another version is refused"; fi
+check "a refused binary leaves the node alone" test ! -s "$NU/service.log" -a ! -e "$NU/bin/chihuahuad.new"
+t_node_update_plan() {
+  INSTALL_TYPE=docker NODE_ROLE=full MONIKER=t NODE_HOME=$NU COSMOVISOR=no CONF_LOADED=1 HUAHUA_YES=1
+  service_ctl() { echo "$1" >> "$NU/service.log"; }; rpc_status() { echo '{}'; }; confirm() { return 0; }
+  upgrade_plan() { printf 'v10.1.2\t123\n'; }; fetch_release() { fake_bin "$2" "$1"; }
+  cmd_node_update v10.1.2
+}
+if run t_node_update_plan >/dev/null 2>&1; then fail "a scheduled chain upgrade is not installed in place"; else pass "a scheduled chain upgrade is not installed in place"; fi
+
 # ---------------------------------------------------------------- summary
 printf '\n%d passed, %d failed\n' "$passed" "$fails"
 [ "$fails" = 0 ]

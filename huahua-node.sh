@@ -1164,10 +1164,21 @@ backup_keys() {
   ok "keys backed up to $dir"
 }
 
+# latest_tag <owner/repo>: the tag of the latest release. The API first, then
+# the redirect of the releases page: the API has a low rate limit for
+# addresses shared by many users, the page does not.
+latest_tag() {
+  local v
+  v=$(curl -fs --max-time 10 "https://api.github.com/repos/$1/releases/latest" 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null || true)
+  [ -n "$v" ] || v=$(curl -fsI --max-time 10 "https://github.com/$1/releases/latest" 2>/dev/null |
+    tr -d '\r' | sed -nE 's#^[Ll]ocation: .*/releases/tag/([^/?]+)$#\1#p' | tail -1 || true)
+  echo "$v"
+}
+
 chain_version() {
   local v
   v=$(curl -fs --max-time 10 "$SNAPSHOT_URL/latest.json" | jq -r '.version // empty' 2>/dev/null || true)
-  [ -n "$v" ] || v=$(curl -fs --max-time 10 "https://api.github.com/repos/$GITHUB_REPO/releases/latest" | jq -r .tag_name)
+  [ -n "$v" ] || v=$(latest_tag "$GITHUB_REPO")
   [ -n "$v" ] && [ "$v" != null ] || die "cannot determine the chihuahuad version to install"
   [[ $v =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid chihuahuad version: $v"
   echo "$v"
@@ -1647,8 +1658,15 @@ ensure_installed() {
 # latest_release: the version of the latest Huahua Node Manager release, empty
 # when GitHub can't be reached
 latest_release() {
-  curl -fsS --max-time 5 "$SELF_RELEASES_API" 2>/dev/null |
-    grep -o '"tag_name": *"[^"]*"' | head -1 | sed 's/.*"v\{0,1\}\([^"]*\)"$/\1/' || true
+  local v
+  v=$(curl -fsS --max-time 5 "$SELF_RELEASES_API" 2>/dev/null |
+    grep -o '"tag_name": *"[^"]*"' | head -1 | sed 's/.*"v\{0,1\}\([^"]*\)"$/\1/' || true)
+  # the API did not answer (rate limit): the redirect of the releases page
+  if [ -z "$v" ] && [ -z "${HUAHUA_RELEASES_API:-}" ]; then
+    v=$(curl -fsI --max-time 5 "https://github.com/$SELF_REPO/releases/latest" 2>/dev/null |
+      tr -d '\r' | sed -nE 's#^[Ll]ocation: .*/releases/tag/v?([0-9][0-9.]*)$#\1#p' | tail -1 || true)
+  fi
+  echo "$v"
 }
 
 # self_update <version> [args]: download that release, check its sha256 and
@@ -2271,7 +2289,10 @@ cmd_status() {
       "  peers        \($peers)",
       "  voting power \($r.validator_info.voting_power)"' <<< "$st"
   fi
-  say "  version      $(node_version)"
+  say "  version      $(node_version)$(bin_ok && is_pie "$(readlink -f "$(node_bin)")" && echo " (position independent)")"
+  local newer
+  newer=$(node_update_available)
+  [ -z "$newer" ] || say "  ${YEL}update       chihuahuad $newer is out${R}: it replaces the binary in place, install it with \"huahua-node node-update\""
   say "  disk         $(du -sh "$NODE_HOME/data" 2>/dev/null | cut -f1)"
   [ -n "$up" ] || die "the node RPC does not answer on $(local_rpc): is the node running? (huahua-node logs)"
   local id name height end
@@ -2310,8 +2331,16 @@ cmd_logs() {
 }
 
 release_for() {
-  curl -fs --max-time 15 "https://api.github.com/repos/$GITHUB_REPO/releases?per_page=50" |
-    jq -r --arg n "$1" '[.[] | select(.draft | not) | .tag_name | select(. == $n or startswith($n + "."))] | first // empty' 2>/dev/null || true
+  local tag
+  tag=$(curl -fs --max-time 15 "https://api.github.com/repos/$GITHUB_REPO/releases?per_page=50" 2>/dev/null |
+    jq -r --arg n "$1" '[.[] | select(.draft | not) | .tag_name | select(. == $n or startswith($n + "."))] | first // empty' 2>/dev/null || true)
+  # the API did not answer (rate limit): upgrades are named after their
+  # release tag, so look for the release of that name directly
+  if [ -z "$tag" ] && [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+     curl -fsIL --max-time 15 -o /dev/null "https://github.com/$GITHUB_REPO/releases/download/$1/chihuahuad_sha256.txt" 2>/dev/null; then
+    tag=$1
+  fi
+  echo "$tag"
 }
 
 stage_upgrade() {
@@ -2342,7 +2371,7 @@ auto_upgrade_times() {
   last=$(systemctl show -p LastTriggerUSec --value "$AUTO_UNIT.timer" 2>/dev/null || true)
   next=$(systemctl show -p NextElapseUSecRealtime --value "$AUTO_UNIT.timer" 2>/dev/null || true)
   [ -n "$last" ] && [ "$last" != n/a ] && [ "$last" != 0 ] || last=never
-  [ -n "$next" ] && [ "$next" != n/a ] && [ "$next" != 0 ] || next=?
+  [ -n "$next" ] && [ "$next" != n/a ] && [ "$next" != 0 ] || next='?'
   echo "last check $last, next $next"
 }
 
@@ -2404,7 +2433,8 @@ auto_upgrade_run() {
   [ "$COSMOVISOR" = yes ] || { warn "cosmovisor is off: nothing to prepare automatically"; return 0; }
   ARCH=$(arch)
   local name height tag id end
-  rpc_status >/dev/null 2>&1 || { warn "the node RPC does not answer: check again later"; return 0; }
+  # with the node down or halted the plan is read from the public REST APIs
+  rpc_status >/dev/null 2>&1 || warn "the node RPC does not answer: reading the upgrade plan from the public APIs"
   IFS=$'\t' read -r name height <<< "$(upgrade_plan)"
   if [ -z "$name" ]; then
     while IFS=$'\t' read -r id name height end; do
@@ -2421,6 +2451,97 @@ auto_upgrade_run() {
   tag=$(release_for "$name")
   [ -n "$tag" ] || { warn "no release found for $name yet: check again at the next run"; return 0; }
   stage_upgrade "$tag" "$name"
+}
+
+# is_pie <binary>: a position independent executable (ELF type ET_DYN), loaded
+# at a different address at every start
+is_pie() { [ "$(od -An -tx1 -j16 -N1 "$1" 2>/dev/null | tr -d ' \n')" = 03 ]; }
+
+# patch_of <running version> <candidate tag>: the candidate when it is a later
+# release of the same major.minor line. Such a release replaces the binary in
+# place, with no upgrade height; anything else goes through a chain upgrade.
+patch_of() {
+  local cur=v${1#v} tag=v${2#v}
+  [[ $cur =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  [ "${cur%.*}" = "${tag%.*}" ] && version_gt "${tag#v}" "${cur#v}" || return 1
+  echo "$tag"
+}
+
+# node_update_available: the tag of a later in-place release than the binary
+# of this node, or nothing. The reference is the version the snapshot service
+# runs, which follows the public nodes.
+node_update_available() {
+  local cur tag
+  bin_ok && cur=$(bin_version "$(node_bin)" 2>/dev/null) || return 0
+  tag=$(curl -fs --max-time 6 "$SNAPSHOT_URL/latest.json" 2>/dev/null | jq -r '.version // empty' 2>/dev/null || true)
+  [ -n "$tag" ] || tag=$(latest_tag "$GITHUB_REPO")
+  patch_of "$cur" "$tag" 2>/dev/null || true
+}
+
+# node_swap_binary <new file>: stop the node, put the file in place of its
+# binary, start it again. The binary of a running node is never renamed or
+# overwritten: the node is stopped first.
+node_swap_binary() {
+  local new=$1 bin i
+  bin=$(readlink -f "$(node_bin)")
+  service_ctl stop
+  mv -f "$new" "$bin"
+  service_ctl start >/dev/null
+  for i in $(seq 1 45); do rpc_status >/dev/null 2>&1 && break; sleep 2; done
+  rpc_status >/dev/null 2>&1
+}
+
+cmd_node_update() {
+  load_conf
+  ARCH=$(arch)
+  local bin cur tag plan height v
+  [ "$INSTALL_TYPE" != manual ] || die "this node was started by hand: add cosmovisor first (huahua-node, tab Upgrade) so that it runs as a service"
+  [ "${NODE_USER:-$(id -un)}" = "$(id -un)" ] || die "the node runs as $NODE_USER: run huahua-node as that user"
+  bin_ok || die "the node binary cannot be run by $(id -un): $(node_bin)"
+  bin=$(readlink -f "$(node_bin)")
+  [ -w "$(dirname "$bin")" ] || die "$(id -un) cannot write $(dirname "$bin")"
+  cur=$(bin_version "$bin") || die "the node binary does not run: $cur"
+
+  if [ "${1:-}" = --rollback ]; then
+    [ -x "$bin.previous" ] || die "no previous binary to go back to ($bin.previous)"
+    v=$(bin_version "$bin.previous" || true)
+    info "the node runs chihuahuad $cur; the previous binary is $v"
+    [ "$NODE_ROLE" = validator ] && warn "the validator misses a few blocks during the restart"
+    confirm "Stop the node, go back to $v and start it again?" n || die "cancelled"
+    if [ "$INSTALL_TYPE" = native ]; then get_sudo || return 1; fi
+    cp -p "$bin.previous" "$bin.new"
+    node_swap_binary "$bin.new" || warn "the node does not answer yet: look at the logs (huahua-node logs)"
+    ok "chihuahuad $(bin_version "$bin" || true) in place"
+    return 0
+  fi
+
+  tag=${1:-}
+  if [ -z "$tag" ]; then
+    tag=$(node_update_available)
+    [ -n "$tag" ] || { ok "chihuahuad $cur is the latest release of its line: nothing to do"; return 0; }
+  fi
+  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid release tag: $tag"
+  patch_of "$cur" "$tag" >/dev/null ||
+    die "$tag does not replace chihuahuad $cur in place: only a later release of the same line does. A chain upgrade is prepared with \"huahua-node upgrade\""
+  IFS=$'\t' read -r plan height <<< "$(upgrade_plan)"
+  [ "${plan:-}" != "$tag" ] || die "$tag is the chain upgrade scheduled at height $height: prepare it with \"huahua-node upgrade\""
+
+  info "chihuahuad $cur -> $tag, a release that replaces the binary in place (no upgrade height, data untouched)"
+  fetch_release "$tag" "$bin.new"
+  v=$(bin_version "$bin.new") || { rm -f "$bin.new"; die "the chihuahuad of release $tag does not run on this system: $v"; }
+  [ "v${v#v}" = "$tag" ] || { rm -f "$bin.new"; die "the downloaded binary reports version $v, not $tag"; }
+  ok "chihuahuad $v downloaded and verified"
+  [ "$NODE_ROLE" = validator ] && warn "the validator misses a few blocks during the restart"
+  confirm "Stop the node, install $tag and start it again?" y || { rm -f "$bin.new"; die "cancelled"; }
+  if [ "$INSTALL_TYPE" = native ]; then get_sudo || { rm -f "$bin.new"; return 1; }; fi
+  cp -p "$bin" "$bin.previous"
+  if node_swap_binary "$bin.new"; then
+    v=$(curl -fs --max-time 5 "$(local_rpc)/abci_info" 2>/dev/null | jq -r '.result.response.version // empty' 2>/dev/null || true)
+    ok "the node runs chihuahuad ${v:-$tag}$(is_pie "$bin" && echo ", position independent")"
+  else
+    warn "the node does not answer yet: look at the logs (huahua-node logs)"
+  fi
+  info "to go back to $cur: huahua-node node-update --rollback"
 }
 
 cmd_auto_upgrade() {
@@ -2658,6 +2779,9 @@ usage: huahua-node [command]
   upgrade     prepare the binary of the scheduled chain upgrade (or of one in voting)
   auto-upgrade [on|off|status]
               hourly check that prepares the scheduled upgrade by itself
+  node-update [tag|--rollback]
+              install a later chihuahuad release of the same line in place
+              (security and hardening releases: no upgrade height), or go back
   update      update the Huahua Node Manager itself to the latest release
   validator   create the validator (key, funds, create-validator)
   unjail      unjail the validator, once the cause of the jailing is fixed
@@ -2701,6 +2825,7 @@ main() {
     logs) cmd_logs ;;
     upgrade) shift; cmd_upgrade "$@" ;;
     auto-upgrade) shift; cmd_auto_upgrade "$@" ;;
+    node-update) shift; cmd_node_update "$@" ;;
     validator) cmd_validator ;;
     unjail) cmd_unjail ;;
     uninstall) cmd_uninstall ;;

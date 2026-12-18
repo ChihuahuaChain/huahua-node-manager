@@ -164,6 +164,7 @@ Nodes of other networks, and nodes of other users, are ignored: run `huahua-node
 | `huahua-node logs` | follow the node log |
 | `huahua-node upgrade [tag [name]]` | fetch the binary of the scheduled upgrade (or of the one in voting) into cosmovisor |
 | `huahua-node auto-upgrade [on\|off\|status]` | turn the automatic upgrades on or off, or show their state |
+| `huahua-node node-update [tag\|--rollback]` | install a later `chihuahuad` release of the same line in place, or go back to the previous binary |
 | `huahua-node validator` | create the validator |
 | `huahua-node unjail` | unjail the validator, once the cause of the jailing is fixed |
 | `huahua-node uninstall` | remove the node, backing up the keys first |
@@ -244,11 +245,11 @@ With cosmovisor, the switch at the height happens by itself. The node only needs
 
 When automatic upgrades are on, a systemd timer runs `huahua-node auto-upgrade run` every hour (and 5 minutes after boot). Each run:
 
-1. asks the node whether an upgrade is scheduled;
+1. asks the node, or the public REST APIs when it does not answer, whether an upgrade is scheduled;
 2. if one is, and its binary is not prepared yet, finds the matching `chihuahuad` release on GitHub, downloads it, checks its sha256 and that it runs, and places it in `cosmovisor/upgrades/<name>/bin`;
 3. if none is, only logs the upgrade proposals still in voting: nothing is installed before governance has approved it.
 
-It never restarts the node and never touches the running binary: cosmovisor still does the switch, at the height decided on chain. If the node RPC does not answer, or the release is not published yet, the run logs it and tries again an hour later.
+It never restarts the node and never touches the running binary: cosmovisor still does the switch, at the height decided on chain. If the node RPC does not answer, the scheduled upgrade is read from the public REST APIs, so the binary is prepared also for a node that is stopped. If the release is not published yet, the run logs it and tries again an hour later.
 
 Why hourly: an expedited proposal gives only a few hours between the end of the vote and the upgrade height, so a daily check could come too late. Compared with letting cosmovisor download the binary at the height (`AUTO_DOWNLOAD`), the binary is in place and verified hours before, and the upgrade does not depend on GitHub answering at that exact moment.
 
@@ -282,6 +283,17 @@ At the upgrade height the node stops, cosmovisor switches the binary and the nod
 huahua-node upgrade                    # the scheduled upgrade, or the one in voting
 huahua-node upgrade v10.0.0 v10.0.0    # a given release for a given upgrade name
 ```
+
+### Releases that replace the binary in place
+
+Some releases have no upgrade height: a security fix, or a hardened build such as v10.1.2. They are fully compatible with the release the chain is on, and each node installs them on its own. `huahua-node status` says when one is out:
+
+```sh
+huahua-node node-update             # download, verify, stop the node, replace the binary, start it
+huahua-node node-update --rollback  # go back to the previous binary
+```
+
+Only a later release of the same line is accepted (v10.1.1 to v10.1.2, not to v10.2.0 or v11.0.0): anything else is a chain upgrade and goes through `huahua-node upgrade`. The binary is replaced while the node is stopped, the data directory and the signing state are not touched, and the previous binary is kept next to the new one. A validator misses a few blocks during the restart. It works for systemd and Docker nodes, with or without cosmovisor.
 
 ### Watching the upgrade
 
